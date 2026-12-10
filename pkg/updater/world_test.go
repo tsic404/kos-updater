@@ -1,13 +1,13 @@
-// Package fixtures builds the pieces the acceptance cases need: the page shell,
-// a throwaway cluster object set, and installed components carrying the status
-// the kernel's own install evaluation writes. Nothing here reaches a real
-// cluster or database.
-package fixtures
+// Package updater_test drives the kos-updater product through its declared
+// pages and its package artifact. The world below is in-process: a fake dynamic
+// client for the kernel objects, the kernel's own install evaluation, an
+// in-memory artifact store, and an injected preflight record source. Nothing
+// here reaches a network, a device or a database.
+package updater_test
 
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"sort"
 	"sync"
 	"testing"
@@ -22,7 +22,6 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
-	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/pages"
@@ -54,15 +53,8 @@ type World struct {
 	Artifacts extension.ArtifactSource
 	// Registry is the contribution projection the install produced.
 	Registry *extension.Registry
-	// Platform answers the platform preflight the upgrade record domain runs;
-	// nil answers an empty report.
-	Platform upgrade.PlatformPreflight
-	// Records is the control-plane upgrade preflight record domain; the page
-	// reads it. A case that needs records calls Upgrade.
-	Records *upgrade.Service
-	// RecordSource overrides the record source the page reads; nil reads
-	// Records. A case that needs a source the record domain cannot produce sets
-	// this.
+	// RecordSource is the control-plane preflight record source the page reads;
+	// nil models a control plane with no record source wired.
 	RecordSource updater.Preflights
 	// ReadNow is the moment the product's reads observe; nil reads Clock.
 	ReadNow func() time.Time
@@ -123,15 +115,44 @@ func (w *World) PageShell(t *testing.T) *pages.Service {
 		Artifacts: w.Artifacts,
 		Now:       w.readClock(),
 	}
-	if w.RecordSource != nil {
-		readings.Preflights = w.RecordSource
-	} else if w.Records != nil {
-		readings.Preflights = w.Records
-	}
+	readings.Preflights = w.RecordSource
 	return pages.New(w.Registry, pages.Config{
 		Readings: pages.Router{updater.Identifier: readings},
 		Now:      w.shellClock(),
 	})
+}
+
+// readClock is the clock the product's reads stamp values with.
+func (w *World) readClock() func() time.Time {
+	if w.ReadNow != nil {
+		return w.ReadNow
+	}
+	return func() time.Time { return Clock }
+}
+
+// shellClock is the clock the shell measures freshness against.
+func (w *World) shellClock() func() time.Time {
+	if w.ShellNow != nil {
+		return w.ShellNow
+	}
+	return func() time.Time { return Clock }
+}
+
+// StaticRecords serves a fixed record list, or a fixed failure, as the
+// control-plane record source.
+type StaticRecords struct {
+	// Served is what the source returns.
+	Served []upgrade.Record
+	// Failure is returned instead of Served when set.
+	Failure error
+}
+
+// Records implements updater.Preflights.
+func (s *StaticRecords) Records(context.Context) ([]upgrade.Record, error) {
+	if s.Failure != nil {
+		return nil, s.Failure
+	}
+	return s.Served, nil
 }
 
 // AdvancingRecords serves one record per read, so a case can tell how many times
@@ -237,153 +258,74 @@ func (r *IdentityRecords) Observations() []IdentityObservation {
 	return append([]IdentityObservation(nil), r.observed...)
 }
 
-// Upgrade opens the control-plane upgrade preflight record domain over this
-// world's cluster: the framework axis runs the kernel's own C-16 judgement over
-// the installed extensions, so a case never hand-writes what the record holds.
-func (w *World) Upgrade(t *testing.T) *upgrade.Service {
-	t.Helper()
-	if w.Records != nil {
-		return w.Records
+// PlatformRecord builds one stored platform preflight record. declared and
+// estimated are the two downtime fields the page presents; an empty estimated
+// value models a preflight that made no estimate.
+func PlatformRecord(id, target, declared, estimated string, affected []string, nodes []string, observed time.Time) upgrade.Record {
+	return upgrade.Record{
+		ID:         id,
+		ObservedAt: observed,
+		Request: upgrade.PreflightRequest{
+			Kind:          upgrade.KindPlatform,
+			TargetVersion: target,
+			Downtime:      declared,
+			Nodes:         nodes,
+		},
+		Result: upgrade.PreflightResult{
+			TargetVersion:        target,
+			DeclaredDowntime:     declared,
+			EstimatedDowntime:    estimated,
+			AffectedApplications: append([]string(nil), affected...),
+		},
 	}
-	store, err := identity.Open(context.Background(), identity.OpenOptions{
-		Path: filepath.Join(t.TempDir(), "kos.db"),
-	})
-	if err != nil {
-		t.Fatalf("open the control-plane database: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	platform := w.Platform
-	if platform == nil {
-		platform = emptyPlatform{}
-	}
-	installer := &extension.Installer{
-		Dynamic:   w.Cluster,
-		Resources: resources(t),
-		Artifacts: w.Artifacts,
-	}
-	w.Records = upgrade.New(upgrade.Config{
-		Store:      store,
-		Platform:   platform,
-		Extensions: installer,
-		Frameworks: installer,
-		Installed:  w.Registry,
-		Now:        w.readClock(),
-	})
-	return w.Records
 }
 
-// emptyPlatform answers a platform preflight that affects nothing.
-type emptyPlatform struct{}
-
-// Preflight implements upgrade.PlatformPreflight.
-func (emptyPlatform) Preflight(context.Context, upgrade.Request) (upgrade.Report, *controlplane.Error) {
-	return upgrade.Report{}, nil
-}
-
-// ReportPlatform answers every platform preflight with one fixed report, so a
-// case can state what the outage affects without standing up the whole flow.
-func ReportPlatform(report upgrade.Report) upgrade.PlatformPreflight {
-	return fixedPlatform{report: report}
-}
-
-// fixedPlatform is a platform preflight with one answer.
-type fixedPlatform struct{ report upgrade.Report }
-
-// Preflight implements upgrade.PlatformPreflight.
-func (p fixedPlatform) Preflight(context.Context, upgrade.Request) (upgrade.Report, *controlplane.Error) {
-	return p.report, nil
-}
-
-// Preflight runs one upgrade preflight through the control-plane record domain
-// and returns the stored record (KOSD-C-88).
-func (w *World) Preflight(t *testing.T, request upgrade.PreflightRequest) upgrade.Record {
-	t.Helper()
-	record, failure := w.Upgrade(t).Preflight(context.Background(), Owner, request)
-	if failure != nil {
-		t.Fatalf("run the upgrade preflight: %s (%s)", failure.Message, failure.Code)
-	}
+// BlockedRecord builds one stored platform preflight record on the framework API
+// version axis: the versions the target removes and the extensions that still
+// declare them.
+func BlockedRecord(id, target string, removed []string, dependents []upgrade.FrameworkDependent, declared, estimated string, affected []string, observed time.Time) upgrade.Record {
+	record := PlatformRecord(id, target, declared, estimated, affected, nil, observed)
+	record.Result.RemovedFrameworkVersions = append([]string(nil), removed...)
+	record.Result.FrameworkDependents = append([]upgrade.FrameworkDependent(nil), dependents...)
+	record.Result.IsBlocked = len(dependents) > 0
 	return record
 }
 
-// resources maps the kernel kinds an installer reads to their served resource
-// names.
-func resources(t *testing.T) map[schema.GroupKind]string {
-	t.Helper()
-	resource, ok := api.ResourceName("SystemComponent")
-	if !ok {
-		t.Fatal("kernel kind SystemComponent has no resource name")
-	}
-	return map[schema.GroupKind]string{
-		{Group: api.Group, Kind: "SystemComponent"}: resource,
-	}
-}
-
-// readClock is the clock the product's reads stamp values with.
-func (w *World) readClock() func() time.Time {
-	if w.ReadNow != nil {
-		return w.ReadNow
-	}
-	return func() time.Time { return Clock }
-}
-
-// shellClock is the clock the shell measures freshness against.
-func (w *World) shellClock() func() time.Time {
-	if w.ShellNow != nil {
-		return w.ShellNow
-	}
-	return func() time.Time { return Clock }
-}
-
-// Product is the install request carrying this product's declaration.
-func Product(t *testing.T) extension.Request {
-	t.Helper()
-	return installRequest(t, "kos-updater", updater.Declaration(), nextCreated())
-}
-
-// DeclarationContent is the product declaration document one install request
-// carries (KOSD-C-17).
-func DeclarationContent(t *testing.T) []byte {
-	t.Helper()
-	content, err := extension.Marshal(updater.Declaration())
-	if err != nil {
-		t.Fatalf("encode the product declaration: %v", err)
-	}
-	return content
-}
-
-// DeclarationMap is the product declaration as a JSON object.
-func DeclarationMap(t *testing.T) map[string]any {
-	t.Helper()
-	var declaration map[string]any
-	if err := json.Unmarshal(DeclarationContent(t), &declaration); err != nil {
-		t.Fatalf("decode the product declaration: %v", err)
-	}
-	return declaration
-}
-
-// OtherProduct is a second extension the isolation cases install beside
-// kos-updater: one page with one item, nothing shared.
-func OtherProduct(t *testing.T) extension.Request {
-	t.Helper()
-	declaration := extension.Declaration{
-		Identifier:       "other-product",
-		Version:          "1.0.0",
-		FrameworkVersion: ">=1.0 <2.0",
-		Contributions: extension.Contributions{
-			Pages: []extension.Page{{
-				ID:             "other-page",
-				Title:          "其他产品",
-				Location:       "panel",
-				ReadOnly:       true,
-				ReadOnlyReason: "本页只读",
-				Items: []extension.PageItem{{
-					ID: "other-item", Label: "其他项", Source: extension.PageSourceObject,
-					Reference: "other-product/other-item",
-				}},
-			}},
+// ExtensionRecord builds one stored extension preflight record holding the
+// contribution difference of every target.
+func ExtensionRecord(id, declared, estimated string, components []upgrade.ComponentOutcome, observed time.Time) upgrade.Record {
+	return upgrade.Record{
+		ID:         id,
+		ObservedAt: observed,
+		Request: upgrade.PreflightRequest{
+			Kind:     upgrade.KindExtension,
+			Downtime: declared,
+		},
+		Result: upgrade.PreflightResult{
+			DeclaredDowntime:  declared,
+			EstimatedDowntime: estimated,
+			Components:        append([]upgrade.ComponentOutcome(nil), components...),
 		},
 	}
-	return installRequest(t, "other", declaration, nextCreated())
+}
+
+// Product is the install request carrying this repository's own package
+// artifact: the archive and digest updater.Build produced.
+func Product(t *testing.T) extension.Request {
+	t.Helper()
+	pkg, archive, err := updater.Build(nil)
+	if err != nil {
+		t.Fatalf("build the product package: %v", err)
+	}
+	return extension.Request{
+		Name:    "kos-updater",
+		Created: nextCreated(),
+		Package: &extension.Package{
+			Reference: "kos-updater-package",
+			Digest:    pkg.Digest.String(),
+			Content:   archive,
+		},
+	}
 }
 
 // Extension is the install request of one test extension with the given target
@@ -395,7 +337,7 @@ func Extension(t *testing.T, name, frameworkRange string) extension.Request {
 		Version:          "1.0.0",
 		FrameworkVersion: frameworkRange,
 	}
-	return installRequest(t, name, declaration, nextCreated())
+	return installRequest(t, name, declaration)
 }
 
 // ExtensionRequiring is the install request of one test extension that declares
@@ -414,12 +356,12 @@ func ExtensionRequiring(t *testing.T, name, frameworkRange string, components ..
 		FrameworkVersion: frameworkRange,
 		Dependencies:     extension.Dependencies{Components: requirements},
 	}
-	return installRequest(t, name, declaration, nextCreated())
+	return installRequest(t, name, declaration)
 }
 
 // installRequest packs one declaration into the artifact the install request
 // names and binds it to its digest (KOSD-C-17).
-func installRequest(t *testing.T, name string, declaration extension.Declaration, created time.Time) extension.Request {
+func installRequest(t *testing.T, name string, declaration extension.Declaration) extension.Request {
 	t.Helper()
 	archive, digest, err := extension.Pack(declaration, nil)
 	if err != nil {
@@ -427,7 +369,7 @@ func installRequest(t *testing.T, name string, declaration extension.Declaration
 	}
 	return extension.Request{
 		Name:    name,
-		Created: created,
+		Created: nextCreated(),
 		Package: &extension.Package{
 			Reference: name + "-package",
 			Digest:    digest,
@@ -522,23 +464,6 @@ func (w *World) Provider(t *testing.T, name string, capabilities ...Capability) 
 	})
 }
 
-// AddPackage publishes one extension package under a reference the control
-// plane's preflight can fetch, so a case can preflight an upgrade to it. It
-// returns the digest the upgrade target must name.
-func (w *World) AddPackage(t *testing.T, reference string, declaration extension.Declaration) string {
-	t.Helper()
-	artifacts, ok := w.Artifacts.(extension.MemoryArtifacts)
-	if !ok {
-		t.Fatalf("the world has no writable artifact store: %T", w.Artifacts)
-	}
-	archive, digest, err := extension.Pack(declaration, nil)
-	if err != nil {
-		t.Fatalf("pack the %s package: %v", reference, err)
-	}
-	artifacts[reference] = archive
-	return digest
-}
-
 // Requirement is one capability edge an application definition declares (C-11).
 type Requirement struct {
 	Name    string
@@ -568,14 +493,14 @@ func (w *World) ApplicationDefinition(t *testing.T, name, version string, requir
 }
 
 // Application writes one installed application that names a definition and is
-// owned by the Owner account, so the Owner session sees it (C-59, C-60).
-func (w *World) Application(t *testing.T, namespace, name, definitionRef string) {
+// owned by the given account, so a session sees it only when it owns it (C-59).
+func (w *World) Application(t *testing.T, namespace, name, definitionRef, owner string) {
 	t.Helper()
-	create(t, w.Cluster, kernelResource(t, "Application"), map[string]any{
+	createIn(t, w.Cluster, namespace, kernelResource(t, "Application"), map[string]any{
 		"apiVersion": api.Group + "/" + v1beta1.GroupVersion.Version,
 		"kind":       "Application",
 		"metadata":   map[string]any{"name": name, "namespace": namespace},
-		"spec":       map[string]any{"definitionRef": definitionRef, "owner": "owner"},
+		"spec":       map[string]any{"definitionRef": definitionRef, "owner": owner},
 	})
 }
 
@@ -672,29 +597,6 @@ func ReadPage(t *testing.T, shell *pages.Service, session identity.Session, id s
 	return page
 }
 
-// ReadPageIn renders one declared page over the caller's context, so a case can
-// give two reads the same one.
-func ReadPageIn(t *testing.T, ctx context.Context, shell *pages.Service, session identity.Session, id string) pages.Page {
-	t.Helper()
-	page, failure := shell.Read(ctx, session, id)
-	if failure != nil {
-		t.Fatalf("read page %q: %s (%s)", id, failure.Message, failure.Code)
-	}
-	return page
-}
-
-// ItemOf returns one rendered item by identity.
-func ItemOf(t *testing.T, page pages.Page, id string) pages.Item {
-	t.Helper()
-	for _, item := range page.Items {
-		if item.ID == id {
-			return item
-		}
-	}
-	t.Fatalf("page %q has no item %q", page.ID, id)
-	return pages.Item{}
-}
-
 // ItemsByID projects one page the way the control-plane API serializes it and
 // indexes its items by identity, so a case judges the projection a browser
 // receives.
@@ -757,6 +659,101 @@ func ListOf(t *testing.T, object map[string]any, key string) []any {
 	return values
 }
 
+// ObjectOf reads one nested object field, failing when it is absent.
+func ObjectOf(t *testing.T, parent map[string]any, key string) map[string]any {
+	t.Helper()
+	raw, found := parent[key]
+	if !found {
+		t.Fatalf("field %q is absent: %v", key, parent)
+	}
+	object, ok := raw.(map[string]any)
+	if !ok {
+		t.Fatalf("field %q is not an object: %v", key, raw)
+	}
+	return object
+}
+
+// ObjectsOf indexes one projected object list by its name field.
+func ObjectsOf(t *testing.T, entries []any) map[string]map[string]any {
+	t.Helper()
+	objects := make(map[string]map[string]any, len(entries))
+	for index, raw := range entries {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("entry %d is not an object: %v", index, raw)
+		}
+		key := String(entry, "name")
+		if key == "" {
+			key = String(entry, "capability")
+		}
+		objects[key] = entry
+	}
+	return objects
+}
+
+// SortedKeys returns a map's keys in order.
+func SortedKeys[T any](entries map[string]T) []string {
+	keys := make([]string, 0, len(entries))
+	for key := range entries {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// StringsOf renders one projected list of strings, sorted so two sets compare
+// independent of the order the encoder chose.
+func StringsOf(t *testing.T, entries []any) []string {
+	t.Helper()
+	values := make([]string, 0, len(entries))
+	for index, raw := range entries {
+		value, ok := raw.(string)
+		if !ok {
+			t.Fatalf("list entry %d is not a string: %v", index, raw)
+		}
+		values = append(values, value)
+	}
+	sort.Strings(values)
+	return values
+}
+
+// Equal compares two sorted string sets.
+func Equal(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+// Contains reports whether one value is in the set.
+func Contains(values []string, value string) bool {
+	for _, candidate := range values {
+		if candidate == value {
+			return true
+		}
+	}
+	return false
+}
+
+// ObservedAtOf reads one projected item's observation time.
+func ObservedAtOf(t *testing.T, item map[string]any) time.Time {
+	t.Helper()
+	text := String(item, "observedAt")
+	if text == "" {
+		t.Fatalf("the item carries no observation time: %v", item)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		t.Fatalf("the item's observation time %q is not a timestamp: %v", text, err)
+	}
+	return parsed.UTC()
+}
+
 // objectSet builds the fake dynamic client holding the kernel objects the cases
 // shape. The scheme registers the objects as unstructured, so the fake stores
 // exactly the JSON the page sources read.
@@ -792,28 +789,18 @@ func kernelResource(t *testing.T, kind string) schema.GroupVersionResource {
 	return schema.GroupVersionResource{Group: api.Group, Version: v1beta1.GroupVersion.Version, Resource: resource}
 }
 
+// createIn stores one namespaced object in the fake client.
+func createIn(t *testing.T, cluster dynamic.Interface, namespace string, resource schema.GroupVersionResource, object map[string]any) {
+	t.Helper()
+	if _, err := cluster.Resource(resource).Namespace(namespace).Create(context.Background(), &unstructured.Unstructured{Object: object}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create %s in %s: %v", resource.Resource, namespace, err)
+	}
+}
+
 // create stores one object in the fake client.
 func create(t *testing.T, cluster dynamic.Interface, resource schema.GroupVersionResource, object map[string]any) {
 	t.Helper()
 	if _, err := cluster.Resource(resource).Create(context.Background(), &unstructured.Unstructured{Object: object}, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create %s: %v", resource.Resource, err)
 	}
-}
-
-// Components lists the names of the installed system components, ordered, so a
-// case can derive an expectation from the stored objects instead of from the
-// page or the record.
-func (w *World) Components(t *testing.T) []string {
-	t.Helper()
-	objects, err := w.Cluster.Resource(kernelResource(t, "SystemComponent")).
-		List(context.Background(), metav1.ListOptions{})
-	if err != nil {
-		t.Fatalf("list the installed components: %v", err)
-	}
-	names := make([]string, 0, len(objects.Items))
-	for index := range objects.Items {
-		names = append(names, objects.Items[index].GetName())
-	}
-	sort.Strings(names)
-	return names
 }

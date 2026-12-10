@@ -2,9 +2,9 @@ name: CI
 
 # The check a pull request can show before it is merged. The steps mirror the
 # Makefile entry points one to one, so a manifest drift cannot hide behind a
-# slow test run: formatting and vet, the unit and acceptance suites, then the
-# package the distribution ships. The Go version is read from go.mod, its only
-# declaration.
+# slow test run: formatting and vet, the production unit suites, the package
+# contract, the coverage gate, then the package the distribution ships. The Go
+# version is read from go.mod, its only declaration.
 
 on:
   pull_request:
@@ -35,11 +35,14 @@ jobs:
       - name: Format and vet
         run: make lint
 
-      - name: Unit and acceptance tests
+      - name: Unit tests
         run: make test
 
-      - name: Acceptance suite
-        run: make acceptance
+      - name: Package contract
+        run: make contract
+
+      - name: Coverage gate
+        run: make cover
 
       - name: Pack the extension
         run: make pack
