@@ -23,7 +23,7 @@ KOS 系统应用：组件页与更新页。面向在 KOS 桌面查看组件能�
 
 - 打包与自测：Go（模块语言版本见 `go.mod`）、`make`。
 - 装载与查看页面：可用的 KOS 集群（kosd 控制面与桌面）、可登录账号；预检与升级动作需要 Owner 角色，并且控制面提供对应的预检与升级写入。
-- 本仓不发布制品；包由下面的命令在本机构建。
+- 包由下面的命令在本机构建；合入 `main` 或推送 `v*` 标签后，CI 的 `publish` 作业把同一包与 `.digest` 发布到 `ghcr.io/tsic404/kos-updater`（标签 `main`、`sha-<提交短码>` 或标签名），可用 `oras pull ghcr.io/tsic404/kos-updater:<tag>` 取回。
 
 ## 打包（本机实测）
 
